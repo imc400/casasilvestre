@@ -7,12 +7,95 @@
 // Configuration
 // ===================================
 const CONFIG = {
-  pricePerNight: 780,
+  basePricePerNight: 780,
+  baseMinNights: 2,
   currency: 'USD',
-  minNights: 2,
+  // Seasonal rates. Each night is priced by the day it starts on, so `end` is
+  // the last night the season covers (a guest checking out that morning is not
+  // charged for it). Ranges are inclusive and must not overlap.
+  seasons: [
+    {
+      name: 'High season',
+      label: 'Dec 1, 2026 - Apr 30, 2027',
+      start: '2026-12-01',
+      end: '2027-04-30',
+      pricePerNight: 850,
+      minNights: 4
+    }
+  ],
   whatsappNumber: '18097134387',
   propertyName: 'Villa Silvestre'
 };
+
+// ===================================
+// Seasonal Pricing
+// ===================================
+
+// Parses 'YYYY-MM-DD' as local midnight. new Date('2026-12-01') would be read as
+// UTC and land on Nov 30 in any timezone behind Greenwich.
+function parseLocalDate(value) {
+  const [year, month, day] = value.split('-').map(Number);
+  return new Date(year, month - 1, day);
+}
+
+// Strips the time part so dates can be compared as calendar days.
+function startOfDay(date) {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate());
+}
+
+// The season covering the night starting on `date`, or null for the base rate.
+function getSeason(date) {
+  const time = startOfDay(date).getTime();
+
+  return CONFIG.seasons.find(season =>
+    time >= parseLocalDate(season.start).getTime() &&
+    time <= parseLocalDate(season.end).getTime()
+  ) || null;
+}
+
+function getRate(date) {
+  const season = getSeason(date);
+
+  return {
+    pricePerNight: season ? season.pricePerNight : CONFIG.basePricePerNight,
+    minNights: season ? season.minNights : CONFIG.baseMinNights
+  };
+}
+
+// The lowest nightly rate on offer, used for the "From $X" headline.
+function getLowestRate() {
+  return CONFIG.seasons.reduce(
+    (lowest, season) => Math.min(lowest, season.pricePerNight),
+    CONFIG.basePricePerNight
+  );
+}
+
+// Prices a stay night by night so a stay crossing a season boundary is charged
+// correctly. When nights fall in different seasons the strictest minimum wins.
+function getQuote(checkin, checkout) {
+  const nights = Math.round((startOfDay(checkout) - startOfDay(checkin)) / (1000 * 60 * 60 * 24));
+  const start = startOfDay(checkin);
+  const lines = [];
+  let total = 0;
+  let minNights = CONFIG.baseMinNights;
+
+  for (let i = 0; i < nights; i++) {
+    const night = new Date(start.getFullYear(), start.getMonth(), start.getDate() + i);
+    const rate = getRate(night);
+
+    total += rate.pricePerNight;
+    minNights = Math.max(minNights, rate.minNights);
+
+    const line = lines.find(item => item.pricePerNight === rate.pricePerNight);
+    if (line) {
+      line.nights++;
+    } else {
+      lines.push({ pricePerNight: rate.pricePerNight, nights: 1 });
+    }
+  }
+
+  return { nights, total, minNights, lines };
+}
 
 // ===================================
 // DOM Elements
@@ -47,6 +130,14 @@ const nightsDisplay = document.getElementById('nightsDisplay');
 const nightsCount = document.getElementById('nightsCount');
 const bookingTotal = document.getElementById('bookingTotal');
 const totalAmount = document.getElementById('totalAmount');
+
+// Pricing Elements
+const heroPriceAmount = document.getElementById('heroPriceAmount');
+const bookingPriceAmount = document.getElementById('bookingPriceAmount');
+const bookingPriceNote = document.getElementById('bookingPriceNote');
+const seasonRates = document.getElementById('seasonRates');
+const calendarMinimumNote = document.getElementById('calendarMinimumNote');
+const calendarLegendText = document.getElementById('calendarLegendText');
 
 // Gallery images for lightbox
 let visibleGalleryItems = [];
@@ -288,6 +379,13 @@ function renderCalendar() {
         }
       }
 
+      // Flag nights that are priced above the base rate
+      const season = getSeason(thisDate);
+      if (season) {
+        dayElement.classList.add('season-high');
+        dayElement.title = `${season.name}: $${season.pricePerNight} ${CONFIG.currency} / night, minimum ${season.minNights} nights`;
+      }
+
       // Add click handler
       dayElement.addEventListener('click', () => handleDateClick(thisDate));
     }
@@ -344,27 +442,98 @@ function updateDateDisplays() {
 
   // Calculate nights and total
   if (selectedCheckin && selectedCheckout) {
-    const nights = Math.round((selectedCheckout - selectedCheckin) / (1000 * 60 * 60 * 24));
-    const total = nights * CONFIG.pricePerNight;
+    const quote = getQuote(selectedCheckin, selectedCheckout);
+    const plural = quote.nights !== 1 ? 's' : '';
 
-    nightsCount.textContent = nights;
+    nightsCount.textContent = quote.nights;
     nightsDisplay.style.display = 'block';
+    updatePriceDisplay(quote);
 
     // Check minimum nights
-    if (nights < CONFIG.minNights) {
+    if (quote.nights < quote.minNights) {
       nightsDisplay.classList.add('minimum-warning');
-      nightsDisplay.innerHTML = `<span>${nights}</span> night${nights !== 1 ? 's' : ''} selected - <strong>Minimum ${CONFIG.minNights} nights required</strong>`;
+      nightsDisplay.innerHTML = `<span>${quote.nights}</span> night${plural} selected - <strong>Minimum ${quote.minNights} nights required for these dates</strong>`;
       bookingTotal.style.display = 'none';
     } else {
       nightsDisplay.classList.remove('minimum-warning');
-      nightsDisplay.innerHTML = `<span>${nights}</span> night${nights !== 1 ? 's' : ''} selected`;
-      totalAmount.textContent = `$${total.toLocaleString()} ${CONFIG.currency}`;
+      nightsDisplay.innerHTML = `<span>${quote.nights}</span> night${plural} selected`;
+      totalAmount.textContent = `$${quote.total.toLocaleString()} ${CONFIG.currency}`;
       bookingTotal.style.display = 'block';
     }
   } else {
     nightsDisplay.style.display = 'none';
     bookingTotal.style.display = 'none';
+    updatePriceDisplay(null);
   }
+}
+
+// ===================================
+// Price Display
+// ===================================
+
+// Builds the rate table and the standing minimum-stay notes from CONFIG, so the
+// copy on the page can never drift from the rates the calculator applies.
+function renderSeasonRates() {
+  const seasonMinimums = CONFIG.seasons
+    .map(season => `${season.minNights} nights in ${season.name.toLowerCase()}`)
+    .join(', ');
+
+  if (heroPriceAmount) {
+    heroPriceAmount.textContent = `From $${getLowestRate().toLocaleString()}`;
+  }
+
+  if (seasonRates) {
+    const rows = CONFIG.seasons.map(season => `
+      <li class="season-rate season-rate-high">
+        <span class="season-rate-label">${season.label}</span>
+        <span class="season-rate-value">$${season.pricePerNight.toLocaleString()} / night &middot; min ${season.minNights} nights</span>
+      </li>`);
+
+    rows.push(`
+      <li class="season-rate">
+        <span class="season-rate-label">Rest of the year</span>
+        <span class="season-rate-value">$${CONFIG.basePricePerNight.toLocaleString()} / night &middot; min ${CONFIG.baseMinNights} nights</span>
+      </li>`);
+
+    seasonRates.innerHTML = rows.join('');
+  }
+
+  if (calendarLegendText && CONFIG.seasons.length) {
+    const season = CONFIG.seasons[0];
+    calendarLegendText.textContent =
+      `${season.name} - $${season.pricePerNight.toLocaleString()} / night, min ${season.minNights} nights`;
+  }
+
+  if (calendarMinimumNote) {
+    calendarMinimumNote.textContent = `Minimum stay: ${CONFIG.baseMinNights} nights, ${seasonMinimums}`;
+  }
+
+  updatePriceDisplay(null);
+}
+
+// Swaps the headline rate for the one that actually applies to the picked dates.
+function updatePriceDisplay(quote) {
+  if (!bookingPriceAmount || !bookingPriceNote) return;
+
+  if (!quote || !quote.nights) {
+    const seasonMinimums = CONFIG.seasons
+      .map(season => `${season.minNights} in ${season.name.toLowerCase()}`)
+      .join(', ');
+
+    bookingPriceAmount.textContent = `From $${getLowestRate().toLocaleString()}`;
+    bookingPriceNote.textContent = `Minimum ${CONFIG.baseMinNights} nights stay, ${seasonMinimums}`;
+    return;
+  }
+
+  const rates = quote.lines.map(line => line.pricePerNight);
+  const lowest = Math.min(...rates);
+  const highest = Math.max(...rates);
+
+  bookingPriceAmount.textContent = lowest === highest
+    ? `$${lowest.toLocaleString()}`
+    : `$${lowest.toLocaleString()} - $${highest.toLocaleString()}`;
+
+  bookingPriceNote.textContent = `Minimum ${quote.minNights} nights for your dates`;
 }
 
 function goToPrevMonth() {
@@ -380,7 +549,8 @@ function goToNextMonth() {
 prevMonthBtn.addEventListener('click', goToPrevMonth);
 nextMonthBtn.addEventListener('click', goToNextMonth);
 
-// Initialize calendar
+// Initialize calendar and rates
+renderSeasonRates();
 renderCalendar();
 
 // ===================================
@@ -450,10 +620,16 @@ function generateWhatsAppMessage(data) {
 
   let nights = 0;
   let total = 0;
+  let rateBreakdown = '';
 
   if (selectedCheckin && selectedCheckout) {
-    nights = Math.round((selectedCheckout - selectedCheckin) / (1000 * 60 * 60 * 24));
-    total = nights * CONFIG.pricePerNight;
+    const quote = getQuote(selectedCheckin, selectedCheckout);
+
+    nights = quote.nights;
+    total = quote.total;
+    rateBreakdown = quote.lines
+      .map(line => `(${line.nights} night${line.nights !== 1 ? 's' : ''} x $${line.pricePerNight}/night)`)
+      .join('\n');
   }
 
   const message = `
@@ -473,7 +649,7 @@ function generateWhatsAppMessage(data) {
 
 *Estimated Total:*
 $${total.toLocaleString()} ${CONFIG.currency}
-(${nights} nights x $${CONFIG.pricePerNight}/night)
+${rateBreakdown}
 
 *Special Requests:*
 ${data.message || 'None'}
@@ -509,11 +685,11 @@ bookingForm.addEventListener('submit', (e) => {
     return;
   }
 
-  // Calculate nights
-  const nights = Math.round((selectedCheckout - selectedCheckin) / (1000 * 60 * 60 * 24));
+  // Calculate nights and check the minimum that applies to the selected dates
+  const quote = getQuote(selectedCheckin, selectedCheckout);
 
-  if (nights < CONFIG.minNights) {
-    showNotification(`Minimum stay is ${CONFIG.minNights} nights.`, 'error');
+  if (quote.nights < quote.minNights) {
+    showNotification(`Minimum stay for these dates is ${quote.minNights} nights.`, 'error');
     return;
   }
 
